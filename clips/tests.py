@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
+from gamification.models import ArchivedRejection
 from .models import Batch, Clip, ClipEdit
 from .services import submit_edit, accept_edit
 
@@ -38,6 +39,30 @@ class ClipWorkflowTests(TestCase):
         self.assertTrue(self.clip.is_done)
         self.assertEqual(self.clip.final_text, "гьаб текст")
         self.assertEqual(self.clip.edits.filter(verdict="accepted", auto_accepted=True).count(), 3)
+    def test_archived_rejection_affects_only_other_clips(self):
+        accepted = Clip.objects.create(batch=self.batch, audio="accepted.wav")
+        for user in self.users:
+            submit_edit(accepted, user, "same")
+        rejected = Clip.objects.create(batch=self.batch, audio="rejected.wav")
+        reviewer = get_user_model().objects.create_user(username="editor")
+        for user in self.users[1:]:
+            ClipEdit.objects.create(clip=rejected, user=user, text="wrong", verdict="rejected", reviewed_by=reviewer)
+        dissent = self.users[2]
+        ArchivedRejection.objects.create(kind="clip", submission_id=101, target_id=self.clip.pk, user=dissent)
+        ArchivedRejection.objects.create(kind="recording", submission_id=102, target_id=rejected.pk, user=dissent)
+
+        other = Clip.objects.create(batch=self.batch, audio="other.wav")
+        for clip in (self.clip, other):
+            for user, text in zip(self.users, ("same", "same", "different")):
+                submit_edit(clip, user, text)
+            clip.refresh_from_db()
+
+        # 1 × 1/2 = 1/2 on the original clip, but 1 × 1/2 > 1/3 on the other.
+        self.assertEqual(self.clip.status, Clip.Status.DISPUTED)
+        self.assertEqual(self.clip.edits.filter(verdict="pending").count(), 3)
+        self.assertEqual(other.final_text, "same")
+        self.assertEqual(other.edits.filter(verdict="accepted", auto_accepted=True).count(), 2)
+        self.assertEqual(other.edits.get(user=dissent).verdict, "pending")
     def test_spaces_do_not_count_as_same_answer(self):
         for user, text in zip(self.users, ("гьаб текст", "гьаб  текст", "гьаб текст")):
             submit_edit(self.clip, user, text)
